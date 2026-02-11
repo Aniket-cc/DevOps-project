@@ -1,0 +1,81 @@
+name: CD - Deploy to EC2
+
+on:
+  workflow_run:
+    workflows: ["CI - Build and Push"]
+    types:
+      - completed
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  deploy:
+    name: Deploy to EC2
+    runs-on: ubuntu-latest
+    if: ${{ github.event.workflow_run.conclusion == 'success' || github.event_name == 'workflow_dispatch' }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Deploy to EC2
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ec2-user
+          key: ${{ secrets.EC2_SSH_KEY }}
+          script: |
+            # Login to GitHub Container Registry
+            echo ${{ secrets.GHCR_TOKEN }} | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+
+            # Create network if not exists
+            docker network create todo-network || true
+
+            # Start PostgreSQL if not running
+            if ! docker ps | grep -q todo-postgres; then
+              docker run -d \
+                --name todo-postgres \
+                --network todo-network \
+                --restart unless-stopped \
+                -e POSTGRES_USER=postgres \
+                -e POSTGRES_PASSWORD=${{ secrets.DB_PASSWORD }} \
+                -e POSTGRES_DB=tododb \
+                -v postgres-data:/var/lib/postgresql/data \
+                postgres:16-alpine
+
+              # Wait for PostgreSQL to be ready
+              sleep 10
+            fi
+
+            # Pull latest API image
+            docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+
+            # Stop and remove existing API container
+            docker stop graphql-todo-api || true
+            docker rm graphql-todo-api || true
+
+            # Run new API container
+            docker run -d \
+              --name graphql-todo-api \
+              --network todo-network \
+              --restart unless-stopped \
+              -p 8000:8000 \
+              -e DATABASE_URL=postgresql://postgres:${{ secrets.DB_PASSWORD }}@todo-postgres:5432/tododb \
+              ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+
+            # Cleanup old images
+            docker image prune -f
+
+            # Verify deployment
+            sleep 5
+            curl -f http://localhost:8000/health || exit 1
+
+      - name: Deployment Status
+        if: success()
+        run: |
+          echo "Deployment successful!"
+          echo "API is available at: http://${{ secrets.EC2_HOST }}:8000/graphql"
